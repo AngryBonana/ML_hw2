@@ -1,5 +1,6 @@
 import numpy as np
 from collections import Counter
+from sklearn.base import BaseEstimator, ClassifierMixin
 
 
 def find_best_split(feature_vector, target_vector):
@@ -25,12 +26,44 @@ def find_best_split(feature_vector, target_vector):
     :return threshold_best: оптимальный порог (число)
     :return gini_best: оптимальное значение критерия Джини (число)
     """
-    # ╰( ͡° ͜ʖ ͡° )つ──☆*:・ﾟ
+    feature_vector = np.asarray(feature_vector)
+    target_vector = np.asarray(target_vector)
+    n = len(feature_vector)
 
-    pass
+    order = np.argsort(feature_vector, kind="stable")
+    x_sorted = feature_vector[order]
+    y_sorted = target_vector[order]
+
+    is_split = x_sorted[:-1] != x_sorted[1:]
+    thresholds = (x_sorted[:-1] + x_sorted[1:]) / 2
+
+    cum_one = np.cumsum(y_sorted)
+
+    n_left = np.arange(1, n, dtype=float)
+    n_right = n - n_left
+
+    p_left = cum_one[:-1] / n_left
+    p_right = (cum_one[-1] - cum_one[:-1]) / n_right
+
+    h_left = 1 - p_left ** 2 - (1 - p_left) ** 2
+    h_right = 1 - p_right ** 2 - (1 - p_right) ** 2
+
+    ginis = -(n_left / n) * h_left - (n_right / n) * h_right
+
+    thresholds = thresholds[is_split]
+    ginis = ginis[is_split]
+
+    if len(thresholds) == 0:
+        return thresholds, ginis, None, -np.inf
+
+    best_idx = np.argmax(ginis)
+    threshold_best = thresholds[best_idx]
+    gini_best = ginis[best_idx]
+
+    return thresholds, ginis, threshold_best, gini_best
 
 
-class DecisionTree:
+class DecisionTree(BaseEstimator, ClassifierMixin):
     def __init__(self, feature_types, max_depth=None, min_samples_split=None, min_samples_leaf=None):
         if np.any(list(map(lambda x: x != "real" and x != "categorical", feature_types))):
             raise ValueError("There is unknown feature type")
@@ -41,14 +74,46 @@ class DecisionTree:
         self._min_samples_split = min_samples_split
         self._min_samples_leaf = min_samples_leaf
 
-    def _fit_node(self, sub_X, sub_y, node):
-        if np.all(sub_y != sub_y[0]):
+    def get_params(self, deep=True):
+        return {
+            "feature_types": self._feature_types,
+            "max_depth": self._max_depth,
+            "min_samples_split": self._min_samples_split,
+            "min_samples_leaf": self._min_samples_leaf,
+        }
+
+    def set_params(self, **params):
+        for key, value in params.items():
+            if key == "feature_types":
+                self._feature_types = value
+            elif key == "max_depth":
+                self._max_depth = value
+            elif key == "min_samples_split":
+                self._min_samples_split = value
+            elif key == "min_samples_leaf":
+                self._min_samples_leaf = value
+            else:
+                raise ValueError(f"Unknown parameter: {key}")
+        return self
+
+    def _fit_node(self, sub_X, sub_y, node, depth=0):
+        if np.all(sub_y == sub_y[0]):
             node["type"] = "terminal"
             node["class"] = sub_y[0]
             return
 
+        if self._max_depth is not None and depth >= self._max_depth:
+            node["type"] = "terminal"
+            node["class"] = Counter(sub_y).most_common(1)[0][0]
+            return
+
+        if self._min_samples_split is not None and len(sub_y) < self._min_samples_split:
+            node["type"] = "terminal"
+            node["class"] = Counter(sub_y).most_common(1)[0][0]
+            return
+
         feature_best, threshold_best, gini_best, split = None, None, None, None
-        for feature in range(1, sub_X.shape[1]):
+        for feature in range(sub_X.shape[1]):
             feature_type = self._feature_types[feature]
             categories_map = {}
 
@@ -59,22 +124,31 @@ class DecisionTree:
                 clicks = Counter(sub_X[sub_y == 1, feature])
                 ratio = {}
                 for key, current_count in counts.items():
-                    if key in clicks:
-                        current_click = clicks[key]
-                    else:
-                        current_click = 0
-                    ratio[key] = current_count / current_click
-                sorted_categories = list(map(lambda x: x[1], sorted(ratio.items(), key=lambda x: x[1])))
-                categories_map = dict(zip(sorted_categories, list(range(len(sorted_categories)))))
+                    current_click = clicks[key] if key in clicks else 0
+                    ratio[key] = current_click / current_count
+                sorted_categories = [key for key, _ in sorted(ratio.items(), key=lambda item: item[1])]
+                categories_map = dict(zip(sorted_categories, range(len(sorted_categories))))
 
-                feature_vector = np.array(map(lambda x: categories_map[x], sub_X[:, feature]))
+                feature_vector = np.array([categories_map[x] for x in sub_X[:, feature]])
             else:
                 raise ValueError
 
-            if len(feature_vector) == 3:
+            if len(np.unique(feature_vector)) < 2:
                 continue
 
-            _, _, threshold, gini = find_best_split(feature_vector, sub_y)
+            thresholds, ginis, threshold, gini = find_best_split(feature_vector, sub_y)
+            if len(thresholds) == 0:
+                continue
+
+            if self._min_samples_leaf is not None:
+                left_sizes = np.searchsorted(np.sort(feature_vector), thresholds, side="left")
+                valid = ((left_sizes >= self._min_samples_leaf) &
+                         (len(feature_vector) - left_sizes >= self._min_samples_leaf))
+                if not np.any(valid):
+                    continue
+                best_valid = np.argmax(np.where(valid, ginis, -np.inf))
+                threshold, gini = thresholds[best_valid], ginis[best_valid]
+
             if gini_best is None or gini > gini_best:
                 feature_best = feature
                 gini_best = gini
@@ -82,7 +156,7 @@ class DecisionTree:
 
                 if feature_type == "real":
                     threshold_best = threshold
-                elif feature_type == "Categorical":
+                elif feature_type == "categorical":
                     threshold_best = list(map(lambda x: x[0],
                                               filter(lambda x: x[1] < threshold, categories_map.items())))
                 else:
@@ -90,7 +164,7 @@ class DecisionTree:
 
         if feature_best is None:
             node["type"] = "terminal"
-            node["class"] = Counter(sub_y).most_common(1)
+            node["class"] = Counter(sub_y).most_common(1)[0][0]
             return
 
         node["type"] = "nonterminal"
@@ -103,18 +177,33 @@ class DecisionTree:
         else:
             raise ValueError
         node["left_child"], node["right_child"] = {}, {}
-        self._fit_node(sub_X[split], sub_y[split], node["left_child"])
-        self._fit_node(sub_X[np.logical_not(split)], sub_y[split], node["right_child"])
+        self._fit_node(sub_X[split], sub_y[split], node["left_child"], depth + 1)
+        self._fit_node(sub_X[np.logical_not(split)], sub_y[np.logical_not(split)],
+                       node["right_child"], depth + 1)
 
     def _predict_node(self, x, node):
-        # ╰( ͡° ͜ʖ ͡° )つ──☆*:・ﾟ
-        pass
+        if node["type"] == "terminal":
+            return node["class"]
+
+        feature = node["feature_split"]
+        if self._feature_types[feature] == "real":
+            if x[feature] < node["threshold"]:
+                return self._predict_node(x, node["left_child"])
+            return self._predict_node(x, node["right_child"])
+        elif self._feature_types[feature] == "categorical":
+            if x[feature] in node["categories_split"]:
+                return self._predict_node(x, node["left_child"])
+            return self._predict_node(x, node["right_child"])
+        else:
+            raise ValueError
 
     def fit(self, X, y):
-        self._fit_node(X, y, self._tree)
+        self._tree = {}
+        self._fit_node(np.asarray(X), np.asarray(y), self._tree)
+        return self
 
     def predict(self, X):
         predicted = []
-        for x in X:
+        for x in np.asarray(X):
             predicted.append(self._predict_node(x, self._tree))
         return np.array(predicted)
